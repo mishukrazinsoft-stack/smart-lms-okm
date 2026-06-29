@@ -1,0 +1,130 @@
+services:
+  lms-postgres:
+    image: postgres:16-alpine
+    container_name: smart-lms-postgres
+    environment:
+      POSTGRES_DB: smart_lms
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - lms_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d smart_lms"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  okm-zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: smart-lms-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  okm-kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: smart-lms-kafka
+    depends_on:
+      okm-zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: okm-zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://okm-kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+
+  okm-neo4j:
+    image: neo4j:5.12.0
+    container_name: smart-lms-neo4j
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/password123
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1G
+    volumes:
+      - okm_neo4j_data:/data
+      - okm_neo4j_logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  lms-api:
+    build:
+      context: ./lms-api
+    container_name: smart-lms-api
+    depends_on:
+      lms-postgres:
+        condition: service_healthy
+      okm-kafka:
+        condition: service_healthy
+      okm-neo4j:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DATABASE_URL: postgresql://postgres:postgres@lms-postgres:5432/smart_lms?schema=public
+      JWT_SECRET: local-smart-lms-change-this-secret
+      JWT_EXPIRES_IN: 7d
+      KAFKA_CLIENT_ID: smart-lms-api
+      KAFKA_BROKERS: okm-kafka:29092
+      KAFKA_TOPIC: lms.events
+      NEO4J_URI: bolt://okm-neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: password123
+    command: sh -c "npx prisma db push && npm run seed && npm start"
+    restart: unless-stopped
+
+  okm-service:
+    build:
+      context: ./okm-service
+    container_name: smart-lms-okm-service
+    depends_on:
+      okm-kafka:
+        condition: service_healthy
+      okm-neo4j:
+        condition: service_healthy
+    environment:
+      OKM_KAFKA_TOPIC: lms.events
+      OKM_KAFKA_BOOTSTRAP: okm-kafka:29092
+      OKM_NEO4J_URI: bolt://okm-neo4j:7687
+      OKM_NEO4J_USER: neo4j
+      OKM_NEO4J_PASSWORD: password123
+      OKM_SPACY_MODEL: en_core_web_sm
+    restart: unless-stopped
+
+volumes:
+  lms_postgres_data:
+  okm_neo4j_data:
+  okm_neo4j_logs:
